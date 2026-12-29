@@ -73,6 +73,13 @@ for await (const entry of entryList) {
   console.log("write", fileName);
 }
 
+// esbuild must not read source maps from the file system
+const patch = await new Deno.Command("git", { args: ["apply", "no-fs-source-map.patch"], stderr: "piped", stdout: "piped" }).output();
+if (!patch.success) {
+  console.error(new TextDecoder().decode(patch.stderr));
+  Deno.exit(1);
+}
+
 if (Deno.args.includes("--dry-run")) {
   Deno.exit(0);
 }
