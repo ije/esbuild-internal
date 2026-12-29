@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -715,6 +716,17 @@ func parseFile(args parseArgs) {
 								source = helpers.FileURLFromFilePath(source).String()
 								sourceMap.Sources[i] = source
 							}
+
+							// Attempt to fill in null entries using the file system
+							if sourceMap.SourcesContent[i].Value == nil {
+								if sourceURL, err := url.Parse(source); err == nil && helpers.IsFileURL(sourceURL) {
+									if absPath, ok := sourceMapFilePath(args.fs, path, helpers.FilePathFromFileURL(args.fs, sourceURL)); ok {
+										if contents, err, _ := args.caches.FSCache.ReadFile(args.fs, absPath); err == nil {
+											sourceMap.SourcesContent[i].Value = helpers.StringToUTF16(contents)
+										}
+									}
+								}
+							}
 						}
 					}
 
@@ -913,8 +925,80 @@ func extractSourceMapFromComment(
 		return path, &contents
 	}
 
-	// The input is not trusted: never read a source map from the file system
-	return logger.Path{}, nil
+	// Support file URLs of two forms:
+	//
+	//   Relative: "./foo.js.map"
+	//   Absolute: "file:///Users/User/Desktop/foo.js.map"
+	//
+	var absPath string
+	if commentURL, err := url.Parse(comment.Text); err != nil {
+		// Show a warning if the comment can't be parsed as a URL
+		log.AddID(logger.MsgID_SourceMap_UnsupportedSourceMapComment, logger.Warning, tracker, comment.Range,
+			fmt.Sprintf("Unsupported source map comment: %s", err.Error()))
+		return logger.Path{}, nil
+	} else if commentURL.Scheme != "" && commentURL.Scheme != "file" {
+		// URLs with schemes other than "file" are unsupported (e.g. "https"),
+		// but don't warn the user about this because it's not a bug they can fix
+		log.AddID(logger.MsgID_SourceMap_UnsupportedSourceMapComment, logger.Debug, tracker, comment.Range,
+			fmt.Sprintf("Unsupported source map comment: Unsupported URL scheme %q", commentURL.Scheme))
+		return logger.Path{}, nil
+	} else if commentURL.Host != "" && commentURL.Host != "localhost" {
+		// File URLs with hosts are unsupported (e.g. "file://foo.js.map")
+		log.AddID(logger.MsgID_SourceMap_UnsupportedSourceMapComment, logger.Warning, tracker, comment.Range,
+			fmt.Sprintf("Unsupported source map comment: Unsupported host %q in file URL", commentURL.Host))
+		return logger.Path{}, nil
+	} else if helpers.IsFileURL(commentURL) {
+		// Handle absolute file URLs
+		absPath = helpers.FilePathFromFileURL(fs, commentURL)
+	} else if absResolveDir == "" {
+		// Fail if plugins don't set a resolve directory
+		log.AddID(logger.MsgID_SourceMap_UnsupportedSourceMapComment, logger.Debug, tracker, comment.Range,
+			"Unsupported source map comment: Cannot resolve relative URL without a resolve directory")
+		return logger.Path{}, nil
+	} else {
+		// Join the (potentially relative) URL path from the comment text
+		// to the resolve directory path to form the final absolute path
+		absResolveURL := helpers.FileURLFromFilePath(absResolveDir)
+		if !strings.HasSuffix(absResolveURL.Path, "/") {
+			absResolveURL.Path += "/"
+		}
+		absPath = helpers.FilePathFromFileURL(fs, absResolveURL.ResolveReference(commentURL))
+	}
+
+	absPath, ok := sourceMapFilePath(fs, source.KeyPath, absPath)
+	if !ok {
+		return logger.Path{}, nil
+	}
+
+	// Try to read the file contents
+	path := logger.Path{Text: absPath, Namespace: "file"}
+	if contents, err, _ := fsCache.ReadFile(fs, absPath); err == syscall.ENOENT {
+		log.AddID(logger.MsgID_SourceMap_MissingSourceMap, logger.Debug, tracker, comment.Range,
+			fmt.Sprintf("Cannot read file: %s", absPath))
+		return logger.Path{}, nil
+	} else if err != nil {
+		prettyPaths := resolver.MakePrettyPaths(fs, path)
+		log.AddID(logger.MsgID_SourceMap_MissingSourceMap, logger.Warning, tracker, comment.Range,
+			fmt.Sprintf("Cannot read file %q: %s", prettyPaths.Select(logPathStyle), err.Error()))
+		return logger.Path{}, nil
+	} else {
+		return path, &contents
+	}
+}
+
+// The input is not trusted: a file in a "node_modules" directory can read a source
+// map or a source only from that directory. This returns the clean path of the
+// target, because a ".." segment can leave the directory through a symlink.
+func sourceMapFilePath(fs fs.FS, from logger.Path, absPath string) (string, bool) {
+	if from.Namespace == "file" {
+		if i := strings.LastIndex(strings.ReplaceAll(from.Text, "\\", "/"), "/node_modules/"); i >= 0 {
+			root := from.Text[:i+len("/node_modules")]
+			if rel, ok := fs.Rel(root, absPath); ok && rel != ".." && !strings.HasPrefix(rel, "../") && !strings.HasPrefix(rel, "..\\") {
+				return fs.Join(root, rel), true
+			}
+		}
+	}
+	return "", false
 }
 
 func sanitizeLocation(fs fs.FS, loc *logger.MsgLocation) {
