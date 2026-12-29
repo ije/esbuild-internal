@@ -720,8 +720,10 @@ func parseFile(args parseArgs) {
 							// Attempt to fill in null entries using the file system
 							if sourceMap.SourcesContent[i].Value == nil {
 								if sourceURL, err := url.Parse(source); err == nil && helpers.IsFileURL(sourceURL) {
-									if contents, err, _ := args.caches.FSCache.ReadFile(args.fs, helpers.FilePathFromFileURL(args.fs, sourceURL)); err == nil {
-										sourceMap.SourcesContent[i].Value = helpers.StringToUTF16(contents)
+									if absPath, ok := sourceMapFilePath(args.fs, path, helpers.FilePathFromFileURL(args.fs, sourceURL)); ok {
+										if contents, err, _ := args.caches.FSCache.ReadFile(args.fs, absPath); err == nil {
+											sourceMap.SourcesContent[i].Value = helpers.StringToUTF16(contents)
+										}
 									}
 								}
 							}
@@ -963,6 +965,11 @@ func extractSourceMapFromComment(
 		absPath = helpers.FilePathFromFileURL(fs, absResolveURL.ResolveReference(commentURL))
 	}
 
+	absPath, ok := sourceMapFilePath(fs, source.KeyPath, absPath)
+	if !ok {
+		return logger.Path{}, nil
+	}
+
 	// Try to read the file contents
 	path := logger.Path{Text: absPath, Namespace: "file"}
 	if contents, err, _ := fsCache.ReadFile(fs, absPath); err == syscall.ENOENT {
@@ -977,6 +984,21 @@ func extractSourceMapFromComment(
 	} else {
 		return path, &contents
 	}
+}
+
+// The input is not trusted: a file in a "node_modules" directory can read a source
+// map or a source only from that directory. This returns the clean path of the
+// target, because a ".." segment can leave the directory through a symlink.
+func sourceMapFilePath(fs fs.FS, from logger.Path, absPath string) (string, bool) {
+	if from.Namespace == "file" {
+		if i := strings.LastIndex(strings.ReplaceAll(from.Text, "\\", "/"), "/node_modules/"); i >= 0 {
+			root := from.Text[:i+len("/node_modules")]
+			if rel, ok := fs.Rel(root, absPath); ok && rel != ".." && !strings.HasPrefix(rel, "../") && !strings.HasPrefix(rel, "..\\") {
+				return fs.Join(root, rel), true
+			}
+		}
+	}
+	return "", false
 }
 
 func sanitizeLocation(fs fs.FS, loc *logger.MsgLocation) {

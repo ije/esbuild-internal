@@ -73,6 +73,13 @@ for await (const entry of entryList) {
   console.log("write", fileName);
 }
 
+// limit the files that a source map can read
+const patch = await new Deno.Command("git", { args: ["apply", "source-map-files.patch"], stderr: "piped", stdout: "piped" }).output();
+if (!patch.success) {
+  console.error(new TextDecoder().decode(patch.stderr));
+  Deno.exit(1);
+}
+
 if (Deno.args.includes("--dry-run")) {
   Deno.exit(0);
 }
